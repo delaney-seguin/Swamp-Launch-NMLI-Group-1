@@ -1,45 +1,51 @@
-// NMLI AVBOARD - flight data logger (step 1: manual start/stop)
+// NMLI AVBOARD - flight data logger
 // Board: Seeed XIAO ESP32-C3
 // I2C bus: SDA -> D4, SCL -> D5, V+ -> 3V3, GND -> GND
 //   XIAO --(QT-to-header cable)--> BMP581 --(QT-to-QT cable)--> LSM6DSOX
 //
-// Samples the barometer and IMU at 50 Hz and, while recording, saves every
-// sample to the onboard flash (see flightlog.h for the storage rules).
+// Samples the barometer and IMU at 50 Hz. On power-up the board ARMS itself:
+// it waits on the pad, detects the launch, records the flight (including the
+// 2 s before launch) to onboard flash, and closes the file after landing.
+// No laptop is needed at the field. See flight.h for the detection rules and
+// flightlog.h for the storage rules.
 //
 // Serial commands (115200 baud, press Enter after each):
 //   help             this list
-//   status           sensors, storage space, recording state
-//   start            begin recording a new flight file
-//   stop             stop recording and close the file
+//   status           sensors, flight state, storage space
+//   arm              wait for a launch and record it automatically
+//   disarm           bench mode: no automatic recording
+//   launch           (armed) pretend a launch was just detected - for bench tests
+//   start / stop     (disarmed) record manually
 //   list             list saved flights
 //   dump [n]         print flight n (or the latest) as CSV
 //   delete <n>       delete flight n
 //   live             toggle a 5 Hz live readout
 //   format YES       ERASE ALL FLIGHTS and re-initialize storage
-//
-// Next step (not in this version): a RAM ring buffer on the pad, automatic
-// launch detection and landing detection, so no laptop is needed at the field.
 
 #include <Arduino.h>
 
+#include "flight.h"
 #include "flightlog.h"
 #include "sensors.h"
 
 namespace {
 
-constexpr uint32_t SAMPLE_PERIOD_MS = 20;     // 50 Hz
-constexpr uint32_t LIVE_PERIOD_MS = 200;      // 5 Hz readout
-constexpr int BASELINE_SAMPLES = 25;          // 0.5 s average at start
+constexpr uint32_t SAMPLE_PERIOD_MS = flight::SAMPLE_PERIOD_MS;  // 50 Hz
+constexpr uint32_t LIVE_PERIOD_MS = 200;                         // 5 Hz readout
+constexpr int BASELINE_SAMPLES = 25;                             // 0.5 s average
 
-float bootGroundHpa = 1013.25f;               // baseline for the live readout
-float flightGroundHpa = 1013.25f;             // baseline for the current flight
 bool liveMode = false;
 uint32_t nextSampleMs = 0;
-uint32_t lateSamples = 0;                     // samples taken more than one period late
+uint32_t lateSamples = 0;  // samples taken more than one period late
 uint32_t baroErrors = 0;
 
+bool manualAllowed() {
+  return flight::state() == flight::State::DISARMED || flight::state() == flight::State::LANDED;
+}
+
 void printHelp() {
-  Serial.println("# commands: help | status | start | stop | list | dump [n] | delete <n> | live | format YES");
+  Serial.println("# commands: help | status | arm | disarm | launch | start | stop | list |"
+                 " dump [n] | delete <n> | live | format YES");
 }
 
 // Averages pressure over BASELINE_SAMPLES readings (blocks ~0.5 s).
@@ -64,10 +70,15 @@ void printStatus() {
   Serial.println();
   Serial.printf("# sampling: 50 Hz, %lu late samples, %lu baro read errors since boot\n",
                 (unsigned long)lateSamples, (unsigned long)baroErrors);
+  flight::printStatus(Serial);
   flightlog::printStatus(Serial);
 }
 
 void startRecording() {
+  if (!manualAllowed()) {
+    Serial.println("# the board is ARMED or in flight - type 'disarm' first for manual recording");
+    return;
+  }
   if (!flightlog::mounted()) {
     Serial.println("# can't record: storage not mounted (see 'status')");
     return;
@@ -82,10 +93,9 @@ void startRecording() {
     Serial.println("# can't record: barometer not reading");
     return;
   }
-  flightGroundHpa = ground;
   uint8_t sensorFlags = (sensors::baroPresent() ? 0x01 : 0) | (sensors::imuPresent() ? 0x02 : 0);
-  if (flightlog::start(SAMPLE_PERIOD_MS, flightGroundHpa, sensorFlags)) {
-    Serial.printf("# RECORDING %s (ground %.2f hPa)\n", flightlog::currentName(), flightGroundHpa);
+  if (flightlog::start(SAMPLE_PERIOD_MS, ground, sensorFlags)) {
+    Serial.printf("# RECORDING %s (ground %.2f hPa)\n", flightlog::currentName(), ground);
     nextSampleMs = millis();
   } else {
     Serial.println("# couldn't create a flight file");
@@ -93,6 +103,10 @@ void startRecording() {
 }
 
 void stopRecording() {
+  if (!manualAllowed()) {
+    Serial.println("# a flight is being recorded automatically - it stops on landing");
+    return;
+  }
   if (!flightlog::logging()) {
     Serial.println("# not recording");
     return;
@@ -119,10 +133,34 @@ void handleCommand(char* line) {
   for (char* c = cmd; *c; c++) *c = tolower(*c);
   if (*cmd == '\0') return;
 
+  bool inFlight = flight::state() == flight::State::FLIGHT;
+
   if (strcmp(cmd, "help") == 0) {
     printHelp();
   } else if (strcmp(cmd, "status") == 0) {
     printStatus();
+  } else if (strcmp(cmd, "arm") == 0) {
+    if (inFlight) {
+      Serial.println("# already in flight");
+    } else {
+      flight::arm();
+      if (flight::state() == flight::State::PAD) {
+        Serial.println("# ARMED - settling for 2 s, then watching for launch");
+      }
+    }
+  } else if (strcmp(cmd, "disarm") == 0) {
+    if (inFlight) {
+      Serial.println("# can't disarm in flight - recording stops on landing");
+    } else {
+      flight::disarm();
+      Serial.println("# DISARMED - bench mode, nothing records automatically");
+    }
+  } else if (strcmp(cmd, "launch") == 0) {
+    if (flight::forceLaunch()) {
+      Serial.println("# simulated launch on the next sample");
+    } else {
+      Serial.println("# 'launch' only works while ARMED on the pad (type 'arm')");
+    }
   } else if (strcmp(cmd, "start") == 0) {
     startRecording();
   } else if (strcmp(cmd, "stop") == 0) {
@@ -131,6 +169,9 @@ void handleCommand(char* line) {
     Serial.println("# flights:");
     flightlog::list(Serial);
   } else if (strcmp(cmd, "dump") == 0) {
+    if (flight::state() == flight::State::PAD) {
+      Serial.println("# note: launch detection pauses while dumping");
+    }
     // The USB serial port drops output if the PC doesn't collect it within the
     // TX timeout (100 ms by default). Wait longer during a dump so no lines are
     // lost, then restore the short timeout: with no PC attached (in flight), a
@@ -141,6 +182,8 @@ void handleCommand(char* line) {
   } else if (strcmp(cmd, "delete") == 0) {
     if (arg == nullptr || *arg == '\0') {
       Serial.println("# usage: delete <n>   (e.g. delete 3)");
+    } else if (inFlight) {
+      Serial.println("# not during a flight");
     } else if (flightlog::remove(arg)) {
       Serial.printf("# deleted %s\n", arg);
     } else {
@@ -151,11 +194,11 @@ void handleCommand(char* line) {
     Serial.printf("# live readout %s\n", liveMode ? "ON" : "OFF");
   } else if (strcmp(cmd, "format") == 0) {
     if (arg && strcmp(arg, "YES") == 0) {
-      if (flightlog::logging()) {
-        Serial.println("# stop recording first");
+      if (!manualAllowed() || flightlog::logging()) {
+        Serial.println("# 'disarm' (and 'stop' any recording) first");
       } else {
         Serial.println("# formatting - all flights will be erased...");
-        Serial.println(flightlog::format() ? "# storage formatted and mounted"
+        Serial.println(flightlog::format() ? "# storage formatted and mounted - type 'arm' to arm"
                                            : "# FORMAT FAILED");
       }
     } else {
@@ -190,18 +233,20 @@ void printLive(const Sample& s) {
     Serial.println("#  Press    Temp    AGL   |  ax     ay     az    |a|  |  gx      gy      gz");
     Serial.println("#  (hPa)    (C)     (m)   |  (g)    (g)    (g)   (g)  |  (dps)   (dps)   (dps)");
   }
-  float ref = flightlog::logging() ? flightGroundHpa : bootGroundHpa;
+  bool manualRec = flightlog::logging() && manualAllowed();
+  float ref = manualRec ? flightlog::groundPressureHpa() : flight::groundPressureHpa();
+  if (isnan(ref)) ref = s.pressure_hpa;
   float agl = pressureToAltitudeM(s.pressure_hpa, ref);
+  const char* tag = flightlog::logging() ? "  [REC]" : "";
   Serial.printf("#  %7.2f  %5.1f  %6.2f |", s.pressure_hpa, s.temp_c, agl);
   if (s.imu_ok) {
     float amag = sqrtf(s.accel_g[0] * s.accel_g[0] + s.accel_g[1] * s.accel_g[1] +
                        s.accel_g[2] * s.accel_g[2]);
     Serial.printf(" %6.2f %6.2f %6.2f %5.2f | %7.1f %7.1f %7.1f%s\n", s.accel_g[0],
                   s.accel_g[1], s.accel_g[2], amag, s.gyro_dps[0], s.gyro_dps[1],
-                  s.gyro_dps[2], flightlog::logging() ? "  [REC]" : "");
+                  s.gyro_dps[2], tag);
   } else {
-    Serial.printf("   --     --     --    --  |    --      --      --%s\n",
-                  flightlog::logging() ? "  [REC]" : "");
+    Serial.printf("   --     --     --    --  |    --      --      --%s\n", tag);
   }
 }
 
@@ -216,7 +261,7 @@ void setup() {
 
   Serial.println();
   Serial.println("# =========================================");
-  Serial.println("#  NMLI AVBOARD flight logger (manual mode)");
+  Serial.println("#  NMLI AVBOARD flight logger");
   Serial.println("# =========================================");
 
   uint32_t attempts = 0;
@@ -235,18 +280,18 @@ void setup() {
   if (sensors::imuPresent()) {
     Serial.printf("# LSM6DSOX OK at 0x%02X (+/-16 g, +/-2000 dps)\n", sensors::imuAddress());
   } else {
-    Serial.println("# LSM6DSOX not found - logging barometer only");
+    Serial.println("# LSM6DSOX not found - launch detection will use altitude only");
   }
 
   if (flightlog::begin()) {
     Serial.println("# storage mounted");
+    flight::arm();
+    Serial.println("# ARMED - will record automatically on launch. Type 'disarm' for bench work.");
   } else {
     Serial.println("# storage NOT mounted. If this is a new board, type 'format YES'.");
     Serial.println("#   (The logger never formats on its own, so a reset can't erase a flight.)");
+    Serial.println("# NOT ARMED - nothing will be recorded until storage is set up");
   }
-
-  float ground = measureGroundPressure();
-  if (!isnan(ground)) bootGroundHpa = ground;
 
   printStatus();
   printHelp();
@@ -271,7 +316,11 @@ void loop() {
   Sample s;
   if (!sensors::read(s)) baroErrors++;
 
-  if (flightlog::logging()) {
+  // Automatic detection and recording (pad / flight / landed).
+  flight::update(s);
+
+  // Manual recording from 'start' (only possible while disarmed or landed).
+  if (manualAllowed() && flightlog::logging()) {
     flightlog::append(s);
   }
 
