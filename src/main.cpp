@@ -1,7 +1,8 @@
 // NMLI AVBOARD - flight data logger
 // Board: Seeed XIAO ESP32-C3
 // I2C bus: SDA -> D4, SCL -> D5, V+ -> 3V3, GND -> GND
-//   XIAO --(QT-to-header cable)--> BMP581 --(QT-to-QT cable)--> LSM6DSOX
+//   BMP581 (0x47, flight detection) + LSM6DSOX (0x6A) + BMP388 (0x77, optional
+//   second barometer, logged only) all share the one bus.
 //
 // Samples the barometer and IMU at 50 Hz. On power-up the board ARMS itself:
 // it waits on the pad, detects the launch, records the flight (including the
@@ -12,7 +13,10 @@
 // Serial commands (115200 baud, press Enter after each):
 //   help             this list
 //   status           sensors, flight state, storage space
-//   arm              wait for a launch and record it automatically
+//   arm              wait for a launch and record it automatically (pad mode:
+//                    a bump that never climbs above 10 m is kept as a file,
+//                    then the board re-arms itself)
+//   arm test         same, but every trigger ends in LANDED - for shake tests
 //   disarm           bench mode: no automatic recording
 //   launch           (armed) pretend a launch was just detected - for bench tests
 //   start / stop     (disarmed) record manually
@@ -38,14 +42,15 @@ bool liveMode = false;
 uint32_t nextSampleMs = 0;
 uint32_t lateSamples = 0;  // samples taken more than one period late
 uint32_t baroErrors = 0;
+uint32_t baro2Errors = 0;
 
 bool manualAllowed() {
   return flight::state() == flight::State::DISARMED || flight::state() == flight::State::LANDED;
 }
 
 void printHelp() {
-  Serial.println("# commands: help | status | arm | disarm | launch | start | stop | list |"
-                 " dump [n] | delete <n> | live | format YES");
+  Serial.println("# commands: help | status | arm | arm test | disarm | launch | start | stop |"
+                 " list | dump [n] | delete <n> | live | format YES");
 }
 
 // Averages pressure over BASELINE_SAMPLES readings (blocks ~0.5 s).
@@ -67,9 +72,13 @@ void printStatus() {
   Serial.printf("# sensors: BMP581 %s, IMU %s", sensors::baroPresent() ? "OK" : "MISSING",
                 sensors::imuPresent() ? "OK" : "not found");
   if (sensors::imuPresent()) Serial.printf(" (0x%02X)", sensors::imuAddress());
+  Serial.printf(", BMP388 %s", sensors::baro2Present() ? "OK" : "not found");
+  if (sensors::baro2Present()) Serial.printf(" (0x%02X)", sensors::baro2Address());
   Serial.println();
-  Serial.printf("# sampling: 50 Hz, %lu late samples, %lu baro read errors since boot\n",
-                (unsigned long)lateSamples, (unsigned long)baroErrors);
+  Serial.printf("# sampling: 50 Hz, %lu late samples, %lu BMP581 read errors", (unsigned long)lateSamples,
+                (unsigned long)baroErrors);
+  if (sensors::baro2Present()) Serial.printf(", %lu BMP388 read errors", (unsigned long)baro2Errors);
+  Serial.println(" since boot");
   flight::printStatus(Serial);
   flightlog::printStatus(Serial);
 }
@@ -93,8 +102,7 @@ void startRecording() {
     Serial.println("# can't record: barometer not reading");
     return;
   }
-  uint8_t sensorFlags = (sensors::baroPresent() ? 0x01 : 0) | (sensors::imuPresent() ? 0x02 : 0);
-  if (flightlog::start(SAMPLE_PERIOD_MS, ground, sensorFlags)) {
+  if (flightlog::start(SAMPLE_PERIOD_MS, ground, sensors::presentFlags())) {
     Serial.printf("# RECORDING %s (ground %.2f hPa)\n", flightlog::currentName(), ground);
     nextSampleMs = millis();
   } else {
@@ -140,12 +148,17 @@ void handleCommand(char* line) {
   } else if (strcmp(cmd, "status") == 0) {
     printStatus();
   } else if (strcmp(cmd, "arm") == 0) {
+    bool test = arg && (strcmp(arg, "test") == 0 || strcmp(arg, "TEST") == 0);
     if (inFlight) {
       Serial.println("# already in flight");
+    } else if (arg && *arg && !test) {
+      Serial.println("# usage: arm   or   arm test");
     } else {
-      flight::arm();
+      flight::arm(test);
       if (flight::state() == flight::State::PAD) {
-        Serial.println("# ARMED - settling for 2 s, then watching for launch");
+        Serial.println(test ? "# ARMED (TEST MODE) - any trigger ends in LANDED. 'arm' or a power"
+                              " cycle returns to normal pad mode."
+                            : "# ARMED - settling for 2 s, then watching for launch");
       }
     }
   } else if (strcmp(cmd, "disarm") == 0) {
@@ -230,8 +243,8 @@ void pollSerial() {
 void printLive(const Sample& s) {
   static uint32_t lines = 0;
   if (lines++ % 25 == 0) {
-    Serial.println("#  Press    Temp    AGL   |  ax     ay     az    |a|  |  gx      gy      gz");
-    Serial.println("#  (hPa)    (C)     (m)   |  (g)    (g)    (g)   (g)  |  (dps)   (dps)   (dps)");
+    Serial.println("#  Press    Temp    AGL   |  ax     ay     az    |a|  |  gx      gy      gz    | BMP388");
+    Serial.println("#  (hPa)    (C)     (m)   |  (g)    (g)    (g)   (g)  |  (dps)   (dps)   (dps) | (hPa)");
   }
   bool manualRec = flightlog::logging() && manualAllowed();
   float ref = manualRec ? flightlog::groundPressureHpa() : flight::groundPressureHpa();
@@ -242,11 +255,15 @@ void printLive(const Sample& s) {
   if (s.imu_ok) {
     float amag = sqrtf(s.accel_g[0] * s.accel_g[0] + s.accel_g[1] * s.accel_g[1] +
                        s.accel_g[2] * s.accel_g[2]);
-    Serial.printf(" %6.2f %6.2f %6.2f %5.2f | %7.1f %7.1f %7.1f%s\n", s.accel_g[0],
-                  s.accel_g[1], s.accel_g[2], amag, s.gyro_dps[0], s.gyro_dps[1],
-                  s.gyro_dps[2], tag);
+    Serial.printf(" %6.2f %6.2f %6.2f %5.2f | %7.1f %7.1f %7.1f |", s.accel_g[0], s.accel_g[1],
+                  s.accel_g[2], amag, s.gyro_dps[0], s.gyro_dps[1], s.gyro_dps[2]);
   } else {
-    Serial.printf("   --     --     --    --  |    --      --      --%s\n", tag);
+    Serial.print("   --     --     --    --  |    --      --      --   |");
+  }
+  if (s.baro2_ok) {
+    Serial.printf(" %7.2f%s\n", s.pressure2_hpa, tag);
+  } else {
+    Serial.printf("    --  %s\n", tag);
   }
 }
 
@@ -282,11 +299,18 @@ void setup() {
   } else {
     Serial.println("# LSM6DSOX not found - launch detection will use altitude only");
   }
+  if (sensors::baro2Present()) {
+    Serial.printf("# BMP388 OK at 0x%02X (second barometer - logged, not used for detection)\n",
+                  sensors::baro2Address());
+  } else {
+    Serial.println("# BMP388 not found - logging without it");
+  }
 
   if (flightlog::begin()) {
     Serial.println("# storage mounted");
     flight::arm();
-    Serial.println("# ARMED - will record automatically on launch. Type 'disarm' for bench work.");
+    Serial.println("# ARMED - will record automatically on launch. Type 'disarm' for bench work,");
+    Serial.println("#   or 'arm test' for shake tests (a bump then stays LANDED instead of re-arming).");
   } else {
     Serial.println("# storage NOT mounted. If this is a new board, type 'format YES'.");
     Serial.println("#   (The logger never formats on its own, so a reset can't erase a flight.)");
@@ -315,6 +339,7 @@ void loop() {
 
   Sample s;
   if (!sensors::read(s)) baroErrors++;
+  if (sensors::baro2Present() && !s.baro2_ok) baro2Errors++;
 
   // Automatic detection and recording (pad / flight / landed).
   flight::update(s);

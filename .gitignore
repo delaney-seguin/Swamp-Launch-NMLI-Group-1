@@ -3,3 +3,9 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Python
+__pycache__/
+
+# Local notes (personal paths and private links) - not for the public repo
+CLAUDE.md
